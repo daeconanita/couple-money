@@ -1,7 +1,9 @@
-import streamlit as st
-import pandas as pd
+import traceback
 from datetime import date
+
 import gspread
+import pandas as pd
+import streamlit as st
 from google.oauth2.service_account import Credentials
 
 st.set_page_config(page_title="情侶共同記帳本", page_icon="💰", layout="centered")
@@ -11,6 +13,11 @@ USER_B = "阿宗"
 COL_A = f"{USER_A}實付"
 COL_B = f"{USER_B}實付"
 COLUMNS = ["日期", "項目", "總金額", COL_A, COL_B, "分帳方式", "狀態", "備註"]
+
+# 先把標題送到瀏覽器，再去讀 Google 試算表。
+# 這樣即使雲端讀取比較慢，使用者看到的也是「標題＋載入提示」，
+# 而不是一片空白、不知道是壞掉還是還在載入。
+st.title("💰 共同記帳與分帳小幫手")
 
 # --- 連線 Google 試算表 ---
 @st.cache_resource
@@ -26,10 +33,12 @@ def get_worksheet():
     sheet_url = st.secrets["sheet_url"]
     return client.open_by_url(sheet_url).sheet1
 
-ws = get_worksheet()
 
+# 讀取結果快取 30 秒：短時間內重新整理或操作時，不必每次都打 Google API。
+# 只要有新增／修改／刪除，下面都會主動清除快取，所以不會看到舊資料。
+@st.cache_data(ttl=30, show_spinner=False)
 def load_data():
-    records = ws.get_all_records()
+    records = get_worksheet().get_all_records()
     if not records:
         return pd.DataFrame(columns=COLUMNS)
     df = pd.DataFrame(records)
@@ -43,16 +52,36 @@ def load_data():
         df[num_col] = pd.to_numeric(df[num_col], errors="coerce").fillna(0)
     return df
 
+
 def save_data(df):
     save_df = df.copy()
     save_df["日期"] = save_df["日期"].astype(str)
     save_df = save_df.fillna("")
+    ws = get_worksheet()
     ws.clear()
     ws.update([COLUMNS] + save_df.values.tolist())
+    # 資料已經改了，清掉快取，下一次讀取才會拿到最新內容
+    load_data.clear()
 
-df = load_data()
 
-st.title("💰 共同記帳與分帳小幫手")
+# --- 載入資料（標題已經先顯示，這裡才開始讀雲端）---
+try:
+    with st.spinner("正在讀取雲端記帳資料…"):
+        df = load_data().copy()
+except Exception:
+    # 詳細錯誤寫進 Streamlit Cloud 的 log，畫面上只給看得懂的提示
+    traceback.print_exc()
+    st.error("讀取雲端記帳資料失敗，請稍後再試一次。")
+    if st.button("🔄 重新嘗試"):
+        load_data.clear()
+        get_worksheet.clear()
+        st.rerun()
+    st.stop()
+
+# 對方剛記了一筆、但還在 30 秒快取內時，可以手動抓最新資料
+if st.button("🔄 重新整理資料"):
+    load_data.clear()
+    st.rerun()
 
 # --- 只針對「未結清」計算金額 ---
 unsettled_df = df[df["狀態"] == "未結清"] if not df.empty else df
@@ -124,7 +153,9 @@ with st.form("add_expense_form", clear_on_submit=True):
             st.warning(f"請至少在「{USER_A} 實付」或「{USER_B} 實付」填入金額！")
         else:
             new_row = [str(exp_date), item.strip(), total, a_paid, b_paid, split_type, "未結清", note.strip()]
-            ws.append_row(new_row)
+            get_worksheet().append_row(new_row)
+            # 新增後清掉快取，重新整理時才看得到剛加入的這一筆
+            load_data.clear()
             st.success(f"已寫入雲端：{item} 總共 ${total}")
             st.rerun()
 
